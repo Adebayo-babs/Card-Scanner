@@ -51,6 +51,8 @@ dependencies {
 
     implementation(libs.androidx.foundation.layout.android)
     implementation(libs.androidx.foundation.layout.android)
+    implementation(libs.play.services.nearby)
+    implementation(libs.play.services.recaptcha)
     coreLibraryDesugaring (libs.desugar.jdk.libs)
 
     implementation(libs.androidx.core.ktx)

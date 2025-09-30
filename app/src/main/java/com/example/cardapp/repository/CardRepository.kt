@@ -2,19 +2,25 @@ package com.example.cardapp.repository
 
 import android.util.Log
 import com.example.cardapp.ApiCardRepository
-import com.example.cardapp.EnquireCardResponse
+import com.example.cardapp.CardEnquiryResult
+import com.example.cardapp.VerificationStats
 import com.example.cardapp.model.BatchCard
+import com.example.cardapp.model.OfflineCardProcessResult
 import com.example.cardapp.model.SubmitScannedCardsRequest
 import com.example.cardapp.model.SubmitScannedCardsResponse
+import com.example.cardapp.model.VerificationResult
 import com.example.cardapp.model.VerifiedCard
 import com.example.cardapp.model.database.BatchCardDao
+import com.example.cardapp.model.database.OfflineCard
+import com.example.cardapp.model.database.OfflineCardDao
 import com.example.cardapp.model.database.VerifiedCardDao
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 class CardRepository(
     private val batchCardDao: BatchCardDao,
-    private val verifiedCardDao: VerifiedCardDao
+    private val verifiedCardDao: VerifiedCardDao,
+    private val offlineCardDao: OfflineCardDao? = null
 ) {
 
     // API repository for network calls
@@ -26,6 +32,121 @@ class CardRepository(
 
     // Cache for current batch card IDs (Local Verification)
     private var currentBatchCardIds: List<String> = emptyList()
+
+    companion object {
+        private const val TAG = "CardRepository"
+    }
+
+    // Store card offline when network is unavailable
+    suspend fun storeCardOffline(
+        cardId: String,
+        holderName: String? = null,
+        additionalData: Map<String, String> = emptyMap()
+    ): Boolean {
+        return withContext(Dispatchers.IO) {
+            try {
+                val offlineCard = OfflineCard(
+                    cardId = cardId,
+                    holderName = holderName,
+                    additionalData = if (additionalData.isNotEmpty()) {
+                        additionalData.entries.joinToString(", ") { "${it.key}: ${it.value}" }
+                    } else null
+                )
+
+                offlineCardDao?.insertOfflineCard(offlineCard)
+                Log.d(TAG, "Card $cardId stored offline successfully")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Error storing card offline: ${e.message}")
+                false
+            }
+        }
+    }
+
+    // Get all unprocessed offline cards
+    suspend fun getOfflineCards(): List<OfflineCard> {
+        return withContext(Dispatchers.IO) {
+            try {
+                offlineCardDao?.getUnprocessedCards() ?: emptyList()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error getting offline cards: ${e.message}")
+                emptyList()
+            }
+        }
+    }
+
+    // Process offline cards against loaded batch
+    suspend fun processOfflineCardsAgainstBatch(batchName: String): List<OfflineCardProcessResult> {
+        return withContext(Dispatchers.IO) {
+            try {
+                val offlineCards = offlineCardDao?.getUnprocessedCards() ?: emptyList()
+                val results = mutableListOf<OfflineCardProcessResult>()
+
+                Log.d(TAG, "Processing ${offlineCards.size} offline cards against $batchName")
+                for (offlineCard in offlineCards) {
+                    try {
+                        val verification = verifyScannedCardAgainstBatch(
+                            scannedCardId = offlineCard.cardId,
+                            targetBatchName = batchName,
+                            holderName = offlineCard.holderName,
+                            additionalData = emptyMap()
+                        )
+
+                        if (verification.isSuccess) {
+                            // Mark as processed and matched
+                            offlineCardDao?.markCardAsProcessed(
+                                offlineCard.cardId,
+                                batchName,
+                                "MATCHED"
+                            )
+
+                            results.add(OfflineCardProcessResult(
+                                cardId = offlineCard.cardId,
+                                success = true,
+                                message = "Found in $batchName",
+                                batchCard = verification.batchCard
+                            ))
+                        } else {
+                            // Mark as processed but not matched
+                            offlineCardDao?.markCardAsProcessed(
+                                offlineCard.cardId,
+                                batchName,
+                                "NOT_MATCHED"
+                            )
+
+                            results.add(OfflineCardProcessResult(
+                                cardId = offlineCard.cardId,
+                                success = false,
+                                message = "Not found in $batchName"
+                            ))
+                        }
+
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error processing offline card ${offlineCard.cardId}: ${e.message}")
+
+                        offlineCardDao?.markCardAsProcessed(
+                            offlineCard.cardId,
+                            batchName,
+                            "ERROR"
+                        )
+
+                        results.add(
+                            OfflineCardProcessResult(
+                            cardId = offlineCard.cardId,
+                            success = false,
+                            message = "Processing error: ${e.message}"
+                        )
+                        )
+                    }
+                }
+                Log.d(TAG, "Processed ${results.size} offline cards")
+                results
+            } catch (e: Exception) {
+                Log.e(TAG, "Error processing offline cards: ${e.message}")
+                emptyList()
+            }
+        }
+    }
 
     // Load specific batch (Called when search button is clicked)
     suspend fun loadSpecificBatch(batchName: String): Boolean {
@@ -44,6 +165,22 @@ class CardRepository(
                 currentBatchCardIds = batchData.cardIds
                 currentlyLoadedBatch = batchName
 
+                // Store in local database for persistence
+                val batchCards = batchData.cardIds.map { cardId ->
+                    BatchCard(
+                        cardId = cardId,
+                        batchName = batchName,
+                        description = "Card from ${batchData.batchName}",
+                        cardOwner = null
+                    )
+                }
+
+                if (batchCards.isNotEmpty()) {
+                    // Clear previous batch data first
+                    batchCardDao.deleteCardsByBatch(batchName)
+                    insertCards(batchCards)
+                }
+
                 Log.d(TAG, "Batch loaded successfully with ${currentBatchCardIds.size} cards")
                 return@withContext true
             } catch (e: Exception) {
@@ -53,15 +190,79 @@ class CardRepository(
         }
     }
 
-    data class CardEnquiryResult(
-        val cardExists: Boolean,
-        val batchName: String?,
-        val batchNumber: Int? = null,
-        val isVerified: Boolean,
-        val message: String,
-        val batchCard: BatchCard? = null,
-        val verifiedCard: VerifiedCard? = null
-    )
+//    Load Job by job number
+    suspend fun loadJobByJobNumber(jobNumber: String): String? {
+        return withContext(Dispatchers.IO) {
+            try {
+                Log.d(TAG, "Loading Job by job number: $jobNumber")
+
+                val batchData = apiRepository.fetchJobByJobNumber(jobNumber)
+                if (batchData == null) {
+                    Log.w(TAG, "Failed to load job data for job $jobNumber")
+                    return@withContext null
+                }
+
+                val batchName = "Batch ${batchData.batchNumber}"
+
+                // Cache the card IDs for fast local verification
+                currentBatchCardIds = batchData.cardIds
+                currentlyLoadedBatch = batchName
+
+                Log.d(TAG, "Job $jobNumber loaded successfully as $batchName with ${currentBatchCardIds.size} cards")
+
+                // Clear any previous batch data from local database
+                if (currentlyLoadedBatch != null) {
+                    batchCardDao.deleteCardsByBatch(currentlyLoadedBatch!!)
+                    Log.d(TAG, "Cleared previous batch data: $currentlyLoadedBatch")
+                }
+
+                // Store batch cards in local database for fast lookups
+                val batchCards = batchData.cardIds.map { cardId ->
+                    BatchCard(
+                        cardId = cardId,
+                        batchName = batchName,
+                        description = "Card from ${batchData.batchName}",
+                        cardOwner = null
+                    )
+                }
+
+                if (batchCards.isNotEmpty()) {
+                    insertCards(batchCards)
+                    Log.d(TAG, "Inserted ${batchCards.size} cards into local database")
+                }
+
+                return@withContext batchName
+
+            }catch (e: Exception) {
+                Log.e(TAG, "Error loading job by job number $jobNumber: ${e.message}")
+                return@withContext null
+            }
+        }
+    }
+
+    // Clear processed offline cards
+    suspend fun clearProcessedOfflineCards() {
+        withContext(Dispatchers.IO) {
+            try {
+                offlineCardDao?.deleteProcessedCards()
+                Log.d(TAG, "Processed offline cards cleared")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error clearing processed offline cards: ${e.message}")
+            }
+        }
+    }
+
+    // Get count of unprocessed offline cards
+    suspend fun getOfflineCardCount(): Int {
+        return withContext(Dispatchers.IO) {
+            try {
+                offlineCardDao?.getUnprocessedCount() ?: 0
+            } catch (e: Exception) {
+                Log.e(TAG, "Error getting offline card count: ${e.message}")
+                0
+            }
+        }
+    }
 
     suspend fun performGlobalEnquiry(cardId: String): CardEnquiryResult {
         return try {
@@ -145,10 +346,6 @@ class CardRepository(
         }
     }
 
-    companion object {
-        private const val TAG = "CardRepository"
-    }
-
     // Initialize repository with API data
     suspend fun initializeWithApi() {
         withContext(Dispatchers.IO) {
@@ -179,21 +376,29 @@ class CardRepository(
         return batchName.replace("Batch", "").trim().toInt()
     }
 
-    // OPTIMIZED: Load specific batch on demand
+    // Load specific batch on demand with offline persistence
     suspend fun loadBatchIfNeeded(batchName: String): Boolean {
         return withContext(Dispatchers.IO) {
             try {
                 Log.d(TAG, "Loading batch if needed: $batchName")
 
-                val batchNumber = batchNameToBatchNumber(batchName)
-
-                // If this batch is already loaded, skip
-                if (currentlyLoadedBatch == batchName) {
+                // Check if batch is already loaded AND we have local data
+                if (currentlyLoadedBatch == batchName && currentBatchCardIds.isNotEmpty()) {
                     Log.d(TAG, "Batch $batchName already loaded, skipping")
                     return@withContext true
                 }
 
-                // Get batch data from API
+                // Try to load from local database first (for offline support)
+                val localCards = batchCardDao.getCardsByBatch(batchName)
+                if (localCards.isNotEmpty()) {
+                    currentBatchCardIds = localCards.map { it.cardId }
+                    currentlyLoadedBatch = batchName
+                    Log.d(TAG, "Loaded batch $batchName from local database with ${localCards.size} cards")
+                    return@withContext true
+                }
+
+                // If not in local DB, try to fetch from API
+                val batchNumber = batchNameToBatchNumber(batchName)
                 val batchData = apiRepository.fetchBatchWithCache(batchNumber)
 
                 if (batchData == null) {
@@ -203,10 +408,6 @@ class CardRepository(
 
                 Log.d(TAG, "Loaded batch: ${batchData.batchName}")
                 Log.d(TAG, "Total cards: ${batchData.totalCards}")
-                Log.d(TAG, "Card IDs: ${batchData.cardIds.size}")
-
-                Log.d(TAG, "Fetched Card IDs: ${batchData.cardIds.joinToString()}")
-
 
                 // Clear any previous batch data from local database
                 if (currentlyLoadedBatch != null) {
@@ -214,7 +415,7 @@ class CardRepository(
                     Log.d(TAG, "Cleared previous batch data: $currentlyLoadedBatch")
                 }
 
-                // Store batch cards in local database for fast lookups
+                // Store batch cards in local database for fast lookups AND offline access
                 val batchCards = batchData.cardIds.map { cardId ->
                     BatchCard(
                         cardId = cardId,
@@ -229,7 +430,8 @@ class CardRepository(
                     Log.d(TAG, "Inserted ${batchCards.size} cards into local database")
                 }
 
-                // Update currently loaded batch
+                // Cache for fast access
+                currentBatchCardIds = batchData.cardIds
                 currentlyLoadedBatch = batchName
 
                 true
@@ -253,60 +455,39 @@ class CardRepository(
                 Log.d(TAG, "Verifying card ID: '$scannedCardId'")
                 Log.d(TAG, "Against loaded batch: '$targetBatchName'")
 
-                // Check if the batch has been loaded
-                if (currentlyLoadedBatch != targetBatchName || currentBatchCardIds.isEmpty()) {
-                    return@withContext VerificationResult(
-                        isSuccess = false,
-                        message = "Batch not loaded. Enter the batch number and click the search button"
-                    )
-                }
+                // First try in-memory cache (fastest)
+                if (currentlyLoadedBatch == targetBatchName && currentBatchCardIds.isNotEmpty()) {
+                    val isFound = currentBatchCardIds.any { it.equals(scannedCardId, ignoreCase = true)}
 
-                // Check if card exists in current batch (Local check only)
-                val isFound = currentBatchCardIds.any { it.equals(scannedCardId, ignoreCase = true)}
-
-                Log.d(TAG, "Local verification result: $isFound")
-
-                if (isFound) {
-                    Log.d(TAG, "Card found in current batch")
-                    val batchCard = BatchCard(
-                        cardId = scannedCardId,
-                        batchName = targetBatchName,
-                        description = "Verified card from $targetBatchName",
-                        cardOwner = holderName
-                    )
-
-                    // Check if already verified to avoid duplicates
-                    val existingVerification = verifiedCardDao.getVerifiedCardById(scannedCardId)
-                    var verifiedId = existingVerification?.id
-
-                    if (existingVerification == null) {
-                        val verifiedCard = VerifiedCard(
-                            cardId = scannedCardId,
-                            batchName = targetBatchName,
-                            holderName = holderName,
-                            additionalData = additionalData.takeIf { it.isNotEmpty() }?.let { data ->
-                                data.entries.joinToString(", ") { "${it.key}: ${it.value}" }
-                            }
+                    if (isFound) {
+                        return@withContext createSuccessfulVerification(
+                            scannedCardId,
+                            targetBatchName,
+                            holderName,
+                            additionalData
                         )
-                        verifiedId = insertVerifiedCard(verifiedCard)
-                        Log.d(TAG, "Added new verification record (ID: $verifiedId)")
                     }
+                }
 
-                    return@withContext VerificationResult(
-                        isSuccess = true,
-                        message = "Card found in $targetBatchName",
-                        batchCard = batchCard,
-                        verifiedCardId = verifiedId
-                    )
-                } else {
-                    Log.d(TAG, "CARD NOT FOUND in current batch")
+                // Fallback to database lookup (for offline scenarios)
+                val batchCard = batchCardDao.getCardById(scannedCardId)
+                val isFoundInDB = batchCard != null && batchCard.batchName == targetBatchName
 
-                    // NO API CALL TO OTHER BATCHES - just return not found
-                    return@withContext VerificationResult(
-                        isSuccess = false,
-                        message = "Card not found in $targetBatchName"
+                if (isFoundInDB) {
+                    Log.d(TAG, "Card found in local database")
+                    return@withContext createSuccessfulVerification(
+                        scannedCardId,
+                        targetBatchName,
+                        holderName,
+                        additionalData
                     )
                 }
+
+                Log.d(TAG, "CARD NOT FOUND in current batch or local database")
+                return@withContext VerificationResult(
+                    isSuccess = false,
+                    message = "Card not found in $targetBatchName"
+                )
             } catch (e: Exception) {
                 Log.e(TAG, "Error during fast verification: ${e.message}")
                 return@withContext VerificationResult(
@@ -317,10 +498,52 @@ class CardRepository(
         }
     }
 
+    private suspend fun createSuccessfulVerification(
+        cardId: String,
+        batchName: String,
+        holderName: String?,
+        additionalData: Map<String, String>
+    ): VerificationResult {
+        val batchCard = BatchCard(
+            cardId = cardId,
+            batchName = batchName,
+            description = "Verified card from $batchName",
+            cardOwner = holderName
+        )
+
+        // Check if already verified to avoid duplicates
+        val existingVerification = verifiedCardDao.getVerifiedCardById(cardId)
+        var verifiedId = existingVerification?.id
+
+        if (existingVerification == null) {
+            val verifiedCard = VerifiedCard(
+                cardId = cardId,
+                batchName = batchName,
+                holderName = holderName,
+                additionalData = additionalData.takeIf { it.isNotEmpty() }?.let { data ->
+                    data.entries.joinToString(", ") { "${it.key}: ${it.value}" }
+                }
+            )
+            verifiedId = insertVerifiedCard(verifiedCard)
+            Log.d(TAG, "Added new verification record (ID: $verifiedId)")
+        }
+        return VerificationResult(
+            isSuccess = true,
+            message = "Card found in $batchName",
+            batchCard = batchCard,
+            verifiedCardId = verifiedId
+        )
+
+    }
+
     suspend fun getCurrentBatchStats(batchName: String): VerificationStats {
         return withContext(Dispatchers.IO) {
             try {
-                val totalCards = currentBatchCardIds.size
+                val totalCards = if (currentlyLoadedBatch == batchName) {
+                    currentBatchCardIds.size
+                } else {
+                    batchCardDao.getCardCountInBatch(batchName)
+                }
                 val verifiedCards = getUniqueVerifiedCountInBatch(batchName)
                 val totalScans = getVerifiedCountInBatch(batchName)
 
@@ -488,34 +711,6 @@ class CardRepository(
             }
         }
     }
-
-    data class VerificationResult(
-        val isSuccess: Boolean,
-        val message: String,
-        val batchCard: BatchCard? = null,
-        val verifiedCardId: Long? = null
-    )
-
-    data class VerificationStats(
-        val totalCards: Int,
-        val verifiedCards: Int,
-        val totalScans: Int
-    ) {
-        val remainingCards: Int get() = totalCards - verifiedCards
-        val completionPercentage: Double get() = if (totalCards > 0) (verifiedCards.toDouble() / totalCards) * 100 else 0.0
-    }
-
-
-
-
-
-
-
-
-
-
-
-
 
     suspend fun submitScannedCards(request: SubmitScannedCardsRequest): SubmitScannedCardsResponse {
         return withContext(Dispatchers.IO) {

@@ -14,14 +14,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.cardapp.model.CardInfo
-import com.example.cardapp.repository.CardRepository
 import java.text.SimpleDateFormat
 import java.util.Locale
 
 @Composable
 fun EnquiryResultDialog(
     cardInfo: CardInfo,
-    enquiryResult: CardRepository.CardEnquiryResult,
+    enquiryResult: CardEnquiryResult,
     onDismiss: () -> Unit
 ) {
     AlertDialog(

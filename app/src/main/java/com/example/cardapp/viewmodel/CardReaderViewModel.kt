@@ -1,13 +1,22 @@
 package com.example.cardapp.viewmodel
 
 import android.content.ContentValues.TAG
+import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.cardapp.ApiService
+import com.example.cardapp.CardEnquiryResult
+import com.example.cardapp.NetworkConnectivityManager
+import com.example.cardapp.VerificationStats
 import com.example.cardapp.model.CardInfo
 import com.example.cardapp.model.ScanningSession
+import com.example.cardapp.model.SubmitScannedCardsRequest
 import com.example.cardapp.model.SubmitScannedCardsResponse
+import com.example.cardapp.model.SubmittedCardData
+import com.example.cardapp.model.database.OfflineCard
+import com.example.cardapp.model.database.OfflineCardDao
 import com.example.cardapp.repository.CardRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,7 +26,10 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
-class CardReaderViewModel : ViewModel() {
+class CardReaderViewModel(
+    private val context: Context,
+    private val offlineCardDao: OfflineCardDao? = null
+) : ViewModel() {
 
     // Dialog state data class
     data class DialogState(
@@ -34,15 +46,54 @@ class CardReaderViewModel : ViewModel() {
     )
 
     data class EnquiryTrigger(
-        val result: CardRepository.CardEnquiryResult,
+        val result: CardEnquiryResult,
         val cardId: String,
         val readTimeMs: Long,
         val timestamp: Long = System.currentTimeMillis()
     )
 
+    // Offline functionality state
+    data class OfflineState(
+        val isOfflineMode: Boolean = false,
+        val offlineCardCount: Int = 0,
+        val showOfflineDialog: Boolean = false,
+        val batchScanResults: BatchScanResult? = null
+    )
+
+    data class BatchScanResult(
+        val totalCards: Int,
+        val matchedCards: Int,
+        val notMatchedCards: Int,
+        val errorCards: Int,
+        val details: List<OfflineCardResult>
+    )
+
+    data class OfflineCardResult(
+        val cardId: String,
+        val status: String,
+        val message: String
+    )
+
+
+
+    // Network connectivity manager
+    private var networkManager: NetworkConnectivityManager? = null
+    val isConnected: StateFlow<Boolean> get() = networkManager?.isConnected ?: MutableStateFlow(false).asStateFlow()
+
 
     companion object {
-        val instance = CardReaderViewModel()
+        fun create(context: Context, offlineCardDao: OfflineCardDao?): CardReaderViewModel {
+            return CardReaderViewModel(context, offlineCardDao)
+        }
+        var instance: CardReaderViewModel? = null
+            private set
+
+        fun initialize(context: Context, offlineCardDao: OfflineCardDao?) {
+            if (instance == null) {
+                instance = CardReaderViewModel(context, offlineCardDao)
+            }
+        }
+//        val instance by lazy {  CardReaderViewModel(context = LocalContext.current, offlineCardDao = null) }
     }
 
     // Using StateFlow for better Compose integration
@@ -79,15 +130,112 @@ class CardReaderViewModel : ViewModel() {
     private val _isEnquirySearching = MutableStateFlow(false)
     val isEnquirySearching: StateFlow<Boolean> = _isEnquirySearching.asStateFlow()
 
-    fun setEnquirySearching(searching: Boolean) {
-        _isEnquirySearching.value = searching
-    }
+    // Offline functionality Stateflow
+    private val _offlineState = MutableStateFlow(OfflineState())
+    val offlineState: StateFlow<OfflineState> = _offlineState.asStateFlow()
+
+    private val _offlineCards = MutableStateFlow<List<OfflineCard>>(emptyList())
+    val offlineCards: StateFlow<List<OfflineCard>> = _offlineCards.asStateFlow()
+
+
 
     init {
-        // Load available batches at startup
+
+        // Initialize network connectivity manager
+        networkManager = NetworkConnectivityManager(context)
+
+        // Load offline cards on startup
+        loadOfflineCards()
+
+        // Auto-cleanup any leftover processed cards
         viewModelScope.launch {
-            _availableBatches.value = repository?.getAvailableBatches() ?: emptyList()
+            offlineCardDao?.deleteProcessedCards()
+            loadOfflineCards()
         }
+
+        // Monitor network changes
+        viewModelScope.launch {
+            networkManager?.isConnected?.collect { connected ->
+                handleNetworkChange(connected)
+            }
+        }
+
+
+        // Load available batches at startup if online
+        viewModelScope.launch {
+            if (isConnected.value) {
+                _availableBatches.value = repository?.getAvailableBatches() ?: emptyList()
+            }
+        }
+    }
+
+    private fun handleNetworkChange(connected: Boolean) {
+        Log.d(TAG, "Network status changed: $connected")
+
+        if (connected) {
+            // Coming back online
+            val offlineCount = _offlineState.value.offlineCardCount
+            val hasLoadedJob = _selectedBatch.value.isNotEmpty()
+
+            if (offlineCount > 0) {
+                if (hasLoadedJob) {
+                    // Job already loaded - process offline cards automatically
+                    showNotFoundDialog(
+                        title = "Back online",
+                        "Internet connection restored. You have $offlineCount cards scanned offline. Processing them against ${_selectedBatch.value}..."
+                    )
+
+                    // Auto-process offline cards against already loaded job
+                    viewModelScope.launch {
+                        try {
+                            processOfflineCards(_selectedBatch.value)
+                        }catch (e: Exception) {
+                            Log.e(TAG, "Error auto-processing offline cards: ${e.message}")
+                        }
+                    }
+                }else {
+                    // No job loaded yet - ask user to enter job number
+                    showNotFoundDialog(
+                        title = "Back online",
+                        message = "Internet connection restored. You have $offlineCount cards scanned offline. Enter a job number to process them"
+                    )
+                }
+            }
+
+
+            // Load available jobs only if not already loaded
+            if (_availableBatches.value.isEmpty()) {
+                viewModelScope.launch {
+                    try {
+                        _availableBatches.value = repository?.getAvailableBatches() ?: emptyList()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error loading batches after reconnect: ${e.message}")
+                    }
+                }
+            }
+        } else {
+            // Going offline
+            val hasLoadedJob = _selectedBatch.value.isNotEmpty()
+
+            if (hasLoadedJob) {
+                showNotFoundDialog(
+                    title = "Connection lost",
+                    message = "Internet connection lost. You can continue scanning cards offline. " +
+                            "Submission will be available when connection is restored."
+                )
+            } else {
+                showNotFoundDialog(
+                    title = "Connection lost",
+                    message = "Internet connection lost. You can scan cards offline, but you'll need to " +
+                            "fetch a job when connection is restored."
+                )
+            }
+        }
+
+        // Update offline mode state
+        _offlineState.value = _offlineState.value.copy(
+            isOfflineMode = !connected
+        )
     }
     // Mutable list for backward compatibility
     val cardList = mutableStateListOf<CardInfo>()
@@ -97,13 +245,211 @@ class CardReaderViewModel : ViewModel() {
 
     fun setRepository(cardRepository: CardRepository) {
         this.repository = cardRepository
-
-        // Load initial batch stats
-//        updateBatchStats()
     }
 
+    fun setEnquirySearching(searching: Boolean) {
+        _isEnquirySearching.value = searching
+    }
+
+    private fun loadOfflineCards() {
+        viewModelScope.launch {
+            try {
+                val cards = offlineCardDao?.getUnprocessedCards() ?: emptyList()
+                _offlineCards.value = cards
+                _offlineState.value = _offlineState.value.copy(
+                    offlineCardCount = cards.size
+                )
+                Log.d(TAG, "Loaded ${cards.size} offline card")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error loading offline cards: ${e.message}")
+            }
+        }
+    }
+
+    // Add card to offline storage when offline
+    fun addCardOffline(cardId: String, holderName: String? = null,
+                       additionalData: Map<String, String> = emptyMap()
+    ) {
+        viewModelScope.launch {
+            try {
+                val offlineCard = OfflineCard(
+                    cardId = cardId,
+                    holderName = holderName,
+                    additionalData = if (additionalData.isNotEmpty()) {
+                        additionalData.entries.joinToString(",") { "${it.key}: ${it.value}" }
+                    } else null
+                )
+
+                offlineCardDao?.insertOfflineCard(offlineCard)
+                loadOfflineCards() // Refresh the list
+
+                // Show in current UI as offline card
+                val cardInfo = CardInfo(
+                    id = cardId,
+                    isVerified = false,
+                    verificationStatus = "OFFLINE",
+                    verificationMessage = "Stored offline - will process when online",
+                    batchName = "Offline Storage",
+                    timestamp = System.currentTimeMillis(),
+                    additionalInfo = "Scanned offline at ${System.currentTimeMillis()}\nWaiting for network connection",
+                    techList = emptyList()
+                )
+
+                val currentCards = _cards.value.toMutableList()
+                currentCards.add(cardInfo)
+                _cards.value = currentCards
+
+                Log.d(TAG, "Card $cardId added to offline storage")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error adding card offline: ${e.message}")
+                showNotFoundDialog(
+                    title = "Error",
+                    message = "Failed to store card offline: ${e.message}"
+                )
+            }
+        }
+    }
+
+    // Process offline cards against a newly loaded batch
+    suspend fun processOfflineCards(batchName: String): BatchScanResult {
+        return try {
+            Log.d(TAG, "Processing offline cards against batch: $batchName")
+
+            val offlineCards = offlineCardDao?.getUnprocessedCards() ?: emptyList()
+            val results = mutableListOf<OfflineCardResult>()
+
+            var matchedCount = 0
+            var notMatchedCount = 0
+            var errorCount = 0
+
+            for (offlineCard in offlineCards) {
+                try {
+                    val verification = repository?.verifyScannedCardAgainstBatch(
+                        scannedCardId = offlineCard.cardId,
+                        targetBatchName = batchName,
+                        holderName = offlineCard.holderName,
+                        additionalData = emptyMap()
+                    )
+
+                    if (verification?.isSuccess == true) {
+                        matchedCount++
+                        offlineCardDao?.markCardAsProcessed(offlineCard.cardId, batchName, "MATCHED")
+                        offlineCardDao?.deleteOfflineCard(offlineCard.cardId)
+                        results.add(OfflineCardResult(
+                            cardId = offlineCard.cardId,
+                            status = "MATCHED",
+                            message = "Found in $batchName"
+                        ))
+
+                        // Add to current verified cards list
+                        val cardInfo = CardInfo(
+                            id = offlineCard.cardId,
+                            isVerified = true,
+                            verificationStatus = "VERIFIED",
+                            verificationMessage = "Verified against $batchName",
+                            batchName = batchName,
+                            timestamp = offlineCard.timestamp,
+                            additionalInfo = "Originally scanned offline",
+                            techList = emptyList()
+                        )
+                        addCardToCurrentList(cardInfo)
+                    } else {
+                        notMatchedCount++
+                        offlineCardDao?.markCardAsProcessed(offlineCard.cardId, batchName, "NOT_MATCHED")
+                        results.add(OfflineCardResult(
+                            cardId = offlineCard.cardId,
+                            status = "NOT_MATCHED",
+                            message = "Not found in $batchName"
+                        ))
+                    }
+
+                } catch (e: Exception) {
+                    errorCount++
+                    offlineCardDao?.markCardAsProcessed(offlineCard.cardId, batchName, "ERROR")
+                    results.add(OfflineCardResult(
+                        cardId = offlineCard.cardId,
+                        status = "ERROR",
+                        message = "Error: ${e.message}"
+                    ))
+                    Log.e(TAG, "Error processing offline card ${offlineCard.cardId}: ${e.message}")
+                }
+            }
+
+            // Refresh offline cards list
+            loadOfflineCards()
+
+            val batchResult = BatchScanResult(
+                totalCards = offlineCards.size,
+                matchedCards = matchedCount,
+                notMatchedCards = notMatchedCount,
+                errorCards = errorCount,
+                details = results
+            )
+
+            _offlineState.value = _offlineState.value.copy(
+                batchScanResults = batchResult,
+                showOfflineDialog = true
+            )
+
+            Log.d(TAG, "Offline processing complete: $matchedCount matched, $notMatchedCount not matched, $errorCount errors")
+            batchResult
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error processing offline cards: ${e.message}")
+            val errorResult = BatchScanResult(
+                totalCards = 0,
+                matchedCards = 0,
+                notMatchedCards = 0,
+                errorCards = 1,
+                details = listOf(OfflineCardResult("", "ERROR", e.message ?: "Unknown error"))
+            )
+            _offlineState.value = _offlineState.value.copy(
+                batchScanResults = errorResult,
+                showOfflineDialog = true
+            )
+            errorResult
+        }
+    }
+
+    private fun addCardToCurrentList(cardInfo: CardInfo) {
+        val currentCards = _cards.value.toMutableList()
+        currentCards.add(cardInfo)
+        _cards.value = currentCards
+
+        // Add to current session if it exists and card is verified
+        _currentSession.value?.let { session ->
+            if (cardInfo.isVerified) {
+                val scanTime = Instant.ofEpochMilli(cardInfo.timestamp)
+                    .atOffset(ZoneOffset.UTC)
+                    .format(DateTimeFormatter.ISO_INSTANT)
+                session.addScannedCard(cardInfo.id, scanTime)
+            }
+        }
+    }
+
+    fun dismissOfflineDialog() {
+        _offlineState.value = _offlineState.value.copy(
+            showOfflineDialog = false,
+            batchScanResults = null
+        )
+    }
+
+    fun clearProcessedOfflineCards() {
+        viewModelScope.launch {
+            try {
+                offlineCardDao?.deleteProcessedCards()
+                loadOfflineCards()
+                Log.d(TAG, "Processed offline cards cleared")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error clearing processed cards: ${e.message}")
+            }
+        }
+    }
+
+
+
     // Trigger enquiry result without adding to cards list
-    fun triggerEnquiryResult(result: CardRepository.CardEnquiryResult, cardId: String, readTimeMs: Long){
+    fun triggerEnquiryResult(result: CardEnquiryResult, cardId: String, readTimeMs: Long){
         _enquiryResult.value = EnquiryTrigger(result, cardId, readTimeMs)
     }
 
@@ -111,7 +457,6 @@ class CardReaderViewModel : ViewModel() {
     fun clearEnquiryResult() {
         _enquiryResult.value = null
     }
-
 
     fun getRepository(): CardRepository? = repository
 
@@ -149,9 +494,6 @@ class CardReaderViewModel : ViewModel() {
     // Set selected batch
     fun setSelectedBatch(batch: String) {
         _selectedBatch.value = batch
-//        viewModelScope.launch {
-//            updateBatchStats()
-//        }
     }
 
     fun showNotFoundDialog(title: String, message: String) {
@@ -173,34 +515,6 @@ class CardReaderViewModel : ViewModel() {
     // Get current selected batch
     fun getCurrentBatch(): String = _selectedBatch.value
 
-    // Update batch statistics
-//    private fun updateBatchStats() {
-//        viewModelScope.launch {
-//            repository?.let { repo ->
-//                try {
-//                    val stats = repo.getVerificationStats(_selectedBatch.value)
-//                    _batchStats.value = stats
-//                } catch (e: Exception) {
-////                  Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-//                }
-//
-//            }
-//        }
-//    }
-
-//    private fun updateBatchStats() {
-//        viewModelScope.launch {
-//            try {
-//                val stats = repository?.getVerificationStats(_selectedBatch.value)
-//                if (stats != null) {
-//                    _batchStats.value = stats
-//                }
-//            } catch (e: Exception) {
-//                Log.e("CardReaderVM", "Failed to update stats: ${e.message}")
-//            }
-//        }
-//    }
-
 
     fun resetCurrentBatch() {
         viewModelScope.launch {
@@ -221,41 +535,13 @@ class CardReaderViewModel : ViewModel() {
 
     fun updateAvailableBatches(batches: List<String>) {
         _availableBatches.value = batches
-        // Set first batch as default if none is selected
-        if (_selectedBatch.value.isEmpty() && batches.isNotEmpty()) {
-            setSelectedBatch(batches.first())
-        }
     }
-
-
-
 
     fun clearCards() {
         cardList.clear()
         _cards.value = emptyList()
     }
 
-//    fun removeCard(cardInfo: CardInfo) {
-//        viewModelScope.launch {
-//            try {
-//                val currentCards = _cards.value.toMutableList()
-//                currentCards.remove(cardInfo)
-//                _cards.value = currentCards
-//
-//                _currentSession.value?.let { session ->
-//                    session.removeScannedCard(cardInfo.id)
-//                    Log.d(TAG, "Removed card from session: ${cardInfo.id}")
-//
-//                }
-//
-//                Log.d(TAG, "Removed card: ${cardInfo.id}")
-//
-//                updateBatchStatsIfNeeded()
-//            } catch (e: Exception) {
-//                Log.e(TAG, "Error removing card: ${e.message}")
-//            }
-//        }
-//    }
 
     fun removeCard(cardInfo: CardInfo) {
         viewModelScope.launch {
@@ -339,7 +625,7 @@ class CardReaderViewModel : ViewModel() {
     }
 
     // Perform enquiry for specific card
-    suspend fun performEnquiry(cardId: String): CardRepository.CardEnquiryResult? {
+    suspend fun performEnquiry(cardId: String): CardEnquiryResult? {
         return try {
             repository?.enquireScannedCard(cardId)
         } catch (e: Exception) {
@@ -348,130 +634,19 @@ class CardReaderViewModel : ViewModel() {
         }
     }
 
-
-
-
-
-
-//    suspend fun performGlobalEnquiry(cardId: String): CardRepository.CardEnquiryResult {
-//        return try {
-//            Log.d(TAG, "Starting global enquiry for card: $cardId")
-//
-//            // Get all available batches
-//            val batches = _availableBatches.value
-//
-//            if (batches.isEmpty()) {
-//                return CardRepository.CardEnquiryResult(
-//                    cardExists = false,
-//                    batchName = null,
-//                    isVerified = false,
-//                    message = "No batches available for search",
-//                    batchCard = null,
-//                    verifiedCard = null,
-//
-//                )
-//            }
-//
-//            Log.d(TAG, "Searching across ${batches.size} batches...")
-//
-//            // Search through each batch
-//            for (batchName in batches) {
-//                try {
-//                    Log.d(TAG, "Checking batch: $batchName")
-//
-//                    // Load the batch and search for the card
-//                    repository?.loadSpecificBatch(batchName)
-//
-//                    val result = repository?.verifyScannedCardAgainstBatch(
-//                        scannedCardId = cardId,
-//                        targetBatchName = batchName,
-//                        holderName = null,
-//                        additionalData = emptyMap()
-//                    )
-//
-//                    if (result?.isSuccess == true) {
-//                        Log.d(TAG, "✅ Card found in batch: $batchName")
-//                        return CardRepository.CardEnquiryResult(
-//                            cardExists = true,
-//                            batchName = batchName,
-//                            isVerified = true,
-//                            message = "Card successfully found in $batchName",
-//                            batchCard = result.batchCard,
-//                            verifiedCard = null
-//                        )
-//                    }
-//
-//                } catch (e: Exception) {
-//                    Log.w(TAG, "Error searching batch $batchName: ${e.message}")
-//                    // Continue searching other batches
-//                    continue
-//                }
-//            }
-//
-//            // Card not found in any batch
-//            Log.d(TAG, "❌ Card not found in any of the ${batches.size} available batches")
-//
-//            return CardRepository.CardEnquiryResult(
-//                cardExists = false,
-//                batchName = null,
-//                isVerified = false,
-//                message = "Card not found in any of the ${batches.size} available batches",
-//                batchCard = null,
-//                verifiedCard = null
-//            )
-//
-//        } catch (e: Exception) {
-//            Log.e(TAG, "Error during global enquiry: ${e.message}")
-//            return CardRepository.CardEnquiryResult(
-//                cardExists = false,
-//                batchName = null,
-//                isVerified = false,
-//                message = "Error during search: ${e.message}",
-//                batchCard = null,
-//                verifiedCard = null
-//            )
-//        }
-//    }
-
-    suspend fun performGlobalEnquiry(cardId: String): CardRepository.CardEnquiryResult {
+    suspend fun loadJobByJobNumber(jobNumber: String, processOfflineCards: Boolean = false): String? {
         return try {
-            Log.d(TAG, "Starting global enquiry for card: $cardId")
-
-            // Check if repository exists
-            if (repository == null) {
-                return CardRepository.CardEnquiryResult(
-                    cardExists = false,
-                    batchName = null,
-                    isVerified = false,
-                    message = "Repository not initialized",
-                    batchCard = null,
-                    verifiedCard = null
-                )
+            val batchName = repository?.loadJobByJobNumber(jobNumber)
+            if (batchName != null && processOfflineCards) {
+                // Process offline cards against this batch
+                processOfflineCards(batchName)
             }
-
-            // Call the repository's global enquiry method
-            repository!!.performGlobalEnquiry(cardId)
-
+            batchName
         } catch (e: Exception) {
-            Log.e(TAG, "Error during global enquiry: ${e.message}")
-            CardRepository.CardEnquiryResult(
-                cardExists = false,
-                batchName = null,
-                isVerified = false,
-                message = "Error during search: ${e.message}",
-                batchCard = null,
-                verifiedCard = null
-            )
+            Log.e(TAG, "Error loading batch by job: ${e.message}")
+            null
         }
     }
-
-
-
-
-
-
-
-
     fun startSession(batchNumber: Int) {
         val currentTime = Instant.now().atOffset(ZoneOffset.UTC)
             .format(DateTimeFormatter.ISO_INSTANT)
@@ -484,61 +659,80 @@ class CardReaderViewModel : ViewModel() {
         Log.d(TAG, "Started new scanning session: ${session.sessionId}")
     }
 
-//    fun addCard(cardInfo: CardInfo) {
-//        val currentCards = _cards.value.toMutableList()
-//        currentCards.add(cardInfo)
-//        _cards.value = currentCards
-//
-//        // Add to current session if it exists and card is verified
-//        _currentSession.value?.let { session ->
-//            if (cardInfo.isVerified) {
-//                val scanTime = Instant.ofEpochMilli(cardInfo.timestamp)
-//                    .atOffset(ZoneOffset.UTC)
-//                    .format(DateTimeFormatter.ISO_INSTANT)
-//
-//                session.addScannedCard(cardInfo.id, scanTime)
-//                Log.d(TAG, "Added card to session: ${cardInfo.id}")
-//            }
-//        }
-//    }
-
-    // Add this to CardReaderViewModel class:
 
     // New StateFlow specifically for enquiry cards
     private val _enquiryCards = MutableStateFlow<List<CardInfo>>(emptyList())
     val enquiryCards: StateFlow<List<CardInfo>> = _enquiryCards.asStateFlow()
 
-    // Modified addCard method:
-//    fun addCard(cardInfo: CardInfo) {
-//        if (cardInfo.verificationStatus == "ENQUIRY") {
-//            Log.d(TAG, "Adding enquiry card to enquiry list: ${cardInfo.id}")
-//            // Add to separate enquiry cards list
-//            val currentEnquiryCards = _enquiryCards.value.toMutableList()
-//            currentEnquiryCards.add(cardInfo)
-//            _enquiryCards.value = currentEnquiryCards
-//            return
-//        }
-//
-//        // Regular cards processing
-//        val currentCards = _cards.value.toMutableList()
-//        currentCards.add(cardInfo)
-//        _cards.value = currentCards
-//
-//        // Add to current session if it exists and card is verified
-//        _currentSession.value?.let { session ->
-//            if (cardInfo.isVerified) {
-//                val scanTime = Instant.ofEpochMilli(cardInfo.timestamp)
-//                    .atOffset(ZoneOffset.UTC)
-//                    .format(DateTimeFormatter.ISO_INSTANT)
-//
-//                session.addScannedCard(cardInfo.id, scanTime)
-//                Log.d(TAG, "Added card to session: ${cardInfo.id}")
-//            }
-//        }
-//    }
-
     // In CardReaderViewModel, replace the addCard method with this:
     fun addCard(cardInfo: CardInfo) {
+        val hasLoadedJob = _selectedBatch.value.isNotEmpty()
+
+        // If offline
+        if (!isConnected.value && cardInfo.verificationStatus != "OFFLINE") {
+            if (hasLoadedJob) {
+                // We have a job loaded locally - verify against it offline
+                viewModelScope.launch {
+                    try {
+                        val verification = repository?.verifyScannedCardAgainstBatch(
+                            scannedCardId = cardInfo.id,
+                            targetBatchName = _selectedBatch.value,
+                            holderName = null,
+                            additionalData = emptyMap()
+                        )
+
+                        if (verification?.isSuccess == true) {
+                            // Card matched - add as verified
+                            val verifiedCard = cardInfo.copy(
+                                isVerified = true,
+                                verificationStatus = "VERIFIED",
+                                verificationMessage = "Verified offline against ${_selectedBatch.value}",
+                                batchName = _selectedBatch.value
+                            )
+
+                            val currentCards = _cards.value.toMutableList()
+                            currentCards.add(verifiedCard)
+                            _cards.value = currentCards
+
+                            // Add to session if exists
+                            _currentSession.value?.let { session ->
+                                val scanTime = Instant.ofEpochMilli(verifiedCard.timestamp)
+                                    .atOffset(ZoneOffset.UTC)
+                                    .format(DateTimeFormatter.ISO_INSTANT)
+                                session.addScannedCard(verifiedCard.id, scanTime)
+                            }
+                            Log.d(TAG, "Card ${cardInfo.id} verified offline against loaded batch")
+                        }
+//                        else {
+//                            // Card not in job - store as offline for later processing
+//                            addCardOffline(
+//                                cardId = cardInfo.id,
+//                                holderName = null,
+//                                additionalData = emptyMap()
+//                            )
+//                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error verifying offline: ${e.message}")
+                        // On error, store offline
+                        addCardOffline(
+                            cardId = cardInfo.id,
+                            holderName = null,
+                            additionalData = emptyMap()
+                        )
+                    }
+                }
+            } else {
+                // No batch loaded - just store offline
+                addCardOffline(
+                    cardId = cardInfo.id,
+                    holderName = null,
+                    additionalData = emptyMap()
+                )
+            }
+            return
+        }
+
+        // Regular online processing
         val currentCards = _cards.value.toMutableList()
 
         // For enquiry cards, add temporarily for detection but don't add to session
@@ -566,6 +760,17 @@ class CardReaderViewModel : ViewModel() {
         }
     }
 
+    fun canSubmit(): Boolean {
+        return isConnected.value && _currentSession.value != null
+    }
+
+    fun getOfflineCardsCount(): Int = _offlineState.value.offlineCardCount
+
+    override fun onCleared() {
+        super.onCleared()
+        networkManager?.cleanup()
+    }
+
     // Clear only enquiry cards (not verification cards)
     fun clearEnquiryCards() {
         viewModelScope.launch {
@@ -581,7 +786,7 @@ class CardReaderViewModel : ViewModel() {
         return _cards.value.any { it.verificationStatus == "ENQUIRY" }
     }
 
-    suspend fun getCurrentBatchStats(): CardRepository.VerificationStats? {
+    suspend fun getCurrentBatchStats(): VerificationStats? {
         return repository?.getVerificationStats(_selectedBatch.value)
     }
 
@@ -620,6 +825,121 @@ class CardReaderViewModel : ViewModel() {
             Log.e(TAG, "Error submitting session: ${e.message}")
             null
         }
+    }
+
+    suspend fun submitVerifiedCardsOnly(notes: String? = null): SubmitScannedCardsResponse? {
+        return try {
+
+            // Check if batch is selected
+            if (_selectedBatch.value.isEmpty()) {
+                return SubmitScannedCardsResponse(
+                    status = "error",
+                    statusCode = 400,
+                    message = "No batch selected"
+                )
+            }
+
+            // Check if session exists
+            if (_currentSession.value == null) {
+                Log.w(TAG, "No active session, creating one for submission")
+                val batchNumber = _selectedBatch.value
+                    .replace("Batch", "")
+                    .trim()
+                    .toIntOrNull() ?: return SubmitScannedCardsResponse(
+                    status = "error",
+                    statusCode = 400,
+                    message = "Invalid batch number"
+                )
+                startSession(batchNumber)
+            }
+            val verifiedCards = _cards.value.filter { it.isVerified && it.verificationStatus == "VERIFIED" }
+
+            if (verifiedCards.isEmpty()) {
+                return SubmitScannedCardsResponse(
+                    status = "error",
+                    statusCode = 400,
+                    message = "No verified cards to submit"
+                )
+            }
+
+            // Extract batch number from selected batch name
+            val batchNumber = _selectedBatch.value
+                .replace("Batch", "")
+                .trim()
+                .toIntOrNull() ?: run {
+                Log.e(TAG, "Invalid batch number from: ${_selectedBatch.value}")
+                return SubmitScannedCardsResponse(
+                    status = "error",
+                    statusCode = 400,
+                    message = "Invalid batch number"
+                )
+            }
+
+            val scannedCardsData = verifiedCards.map { card ->
+                SubmittedCardData(
+                    cardId = card.id,
+                    scanTime = Instant.ofEpochMilli(card.timestamp)
+                        .atOffset(ZoneOffset.UTC)
+                        .format(DateTimeFormatter.ISO_INSTANT)
+                )
+            }
+
+
+            val currentTime = Instant.now().atOffset(ZoneOffset.UTC)
+                .format(DateTimeFormatter.ISO_INSTANT)
+            val currentSession = _currentSession.value
+
+
+            val request = SubmitScannedCardsRequest(
+                batchNumber = batchNumber,
+                sessionStartTime = currentSession?.startTime ?: currentTime,
+                sessionEndTime = currentTime,
+                deviceId = android.os.Build.MODEL + "_" + android.os.Build.ID,
+                operatorId = "USER_${System.currentTimeMillis()}",
+                scannedCards = scannedCardsData,
+                notes = notes
+            )
+
+            Log.d(TAG, "Submitting ${scannedCardsData.size} verified cards for batch $batchNumber")
+
+            val apiResponse = ApiService.api.submitScannedCards(request)
+            val responseBody = apiResponse.body()
+
+            if (apiResponse.isSuccessful && responseBody != null) {
+                Log.d(TAG, "Submission successful: ${responseBody.status}")
+                responseBody
+            } else {
+                val errorBody = apiResponse.errorBody()?.string()
+                Log.e(TAG, "Submission failed: ${apiResponse.code()} - $errorBody")
+                SubmitScannedCardsResponse(
+                    status = "error",
+                    statusCode = apiResponse.code(),
+                    message = "API error: ${apiResponse.message()} - $errorBody"
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error submitting verified cards: ${e.message}")
+            e.printStackTrace()
+            SubmitScannedCardsResponse(
+                status = "error",
+                statusCode = 500,
+                message = "Submission failed: ${e.message}"
+            )
+        }
+    }
+
+
+    // Also add a method to clean up unverified cards after successful submission
+    fun clearUnverifiedCardsAfterSubmission() {
+        val verifiedCards = _cards.value.filter { card ->
+            card.verificationStatus == "VERIFIED" && card.isVerified
+        }
+
+        Log.d("CardReaderViewModel", "Removing ${_cards.value.size - verifiedCards.size} unverified cards from UI after submission")
+
+        // Keep only verified cards that were successfully submitted
+        // Or clear all if submission was successful
+        _cards.value = emptyList()
     }
 
 

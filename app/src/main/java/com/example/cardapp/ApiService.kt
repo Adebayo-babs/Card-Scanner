@@ -12,20 +12,8 @@ import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
 
-data class BatchInfo(
-    val batchName: String? = null,
-    val batchNumber: String? = null,
-    val totalCards: Int = 0,
-    val cards: List<String>? = null,
-    val description: String? = null
-)
-
-data class BatchResponse(
-    val status: String,
-    val statusCode: Int,
-    val message: String,
-    val data: Batch,
-    val metadata: Any? = null
+data class FetchJobByJobRequest(
+    val jobNumber: String
 )
 
 data class Batch(
@@ -127,27 +115,6 @@ data class SubmitCorrectionResponse(
     val correctionId: String? = null
 )
 
-//data class SubmitScannedCardsRequest(
-//    val sessionId: String? = null,
-//    val batchNumber: String,
-//    val scannedCards: List<ScannedCardData>,
-//    val scannerInfo: ScannerInfo? = null
-//)
-
-data class ScannedCardData(
-    val cardId: String,
-    val timestamp: String,
-    val holderName: String? = null,
-    val verified: Boolean,
-    val additionalData: Map<String, String>? = null
-)
-
-data class ScannerInfo(
-    val deviceId: String? = null,
-    val appVersion: String? = null,
-    val scannerName: String? = null
-)
-
 data class BatchListResponse(
     val status: String,
     val statusCode: Int,
@@ -180,14 +147,10 @@ data class BatchSummary(
 )
 
 data class FetchBatchRequest(
-    val batchNumber: Int
+    val batchNumber: Int,
+    val jobNumber: String? = null
 )
 
-data class ApiResponse(
-    val status: String,
-    val message: String,
-    val data: Any? = null
-)
 
 
 
@@ -202,6 +165,9 @@ interface CardBatchApi {
     // Fetch specific batch information
     @POST("/api/v1/card-batch-scanning/fetch-batch")
     suspend fun fetchBatch(@Body request: FetchBatchRequest): FetchBatchResponse
+
+    @POST("/api/v1/card-batch-scanning/fetch-batch")
+    suspend fun fetchJobByJobNumber(@Body request: FetchJobByJobRequest): FetchBatchResponse
 
     // Get batch summary statistics
     @GET("/api/v1/card-batch-scanning/batches/summary-stats")
@@ -273,6 +239,7 @@ interface CardBatchApi {
     // Cleanup old scan sessions
     @DELETE("/api/v1/card-batch-scanning/sessions/cleanup")
     suspend fun cleanupOldSessions(): Map<String, Any>
+
 }
 
 // API Service singleton

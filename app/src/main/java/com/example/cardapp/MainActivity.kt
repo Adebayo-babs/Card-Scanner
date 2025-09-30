@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import com.example.cardapp.model.CardInfo
+import com.example.cardapp.model.VerificationResult
 import com.example.cardapp.model.database.CardDatabase
 import com.example.cardapp.repository.CardRepository
 import com.example.cardapp.repository.OptimizedCardDataReader
@@ -85,6 +86,10 @@ class MainActivity : ComponentActivity() {
         }
 
         setupNFC()
+
+        val database = CardDatabase.getDatabase(this)
+        CardReaderViewModel.initialize(this, database.offlineCardDao())
+
         setupDatabase()
 
         enableEdgeToEdge()
@@ -183,24 +188,20 @@ class MainActivity : ComponentActivity() {
     private fun setupDatabase() {
 
         // Initialize database and repository
-        val database = CardDatabase.getDatabase(this)
+//        val database = CardDatabase.getDatabase(this)
         cardRepository = CardRepository(
-            database.batchCardDao(),
-            database.verifiedCardDao()
+            CardDatabase.getDatabase(this).batchCardDao(),
+            CardDatabase.getDatabase(this).verifiedCardDao()
         )
 
         // Get available batches from API
         val batches = cardRepository.getAvailableBatches()
-        CardReaderViewModel.instance.updateAvailableBatches(batches)
+        CardReaderViewModel.instance!!.updateAvailableBatches(batches)
 
-        CardReaderViewModel.instance.setRepository(cardRepository)
+        CardReaderViewModel.instance!!.setRepository(cardRepository)
 
         lifecycleScope.launch {
             try {
-                // Show loading message
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Connecting to API...", Toast.LENGTH_SHORT).show()
-                }
 
                 // Initialize with API data
                 cardRepository.initializeWithApi()
@@ -210,17 +211,17 @@ class MainActivity : ComponentActivity() {
 
                 if (batches.isEmpty()) {
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "No active batches found in API", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "No active jobs found in API", Toast.LENGTH_LONG).show()
                     }
                     return@launch
                 }
 
                 // Update ViewModel with API batches
-                CardReaderViewModel.instance.updateAvailableBatches(batches)
+                CardReaderViewModel.instance!!.updateAvailableBatches(batches)
 
                 // Show success message
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Connected! ${batches.size} batches available", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Connected! ${batches.size} jobs available", Toast.LENGTH_SHORT).show()
                 }
 
                 Log.d(TAG, "Available batches loaded: $batches")
@@ -233,10 +234,10 @@ class MainActivity : ComponentActivity() {
             }
 
             lifecycleScope.launch {
-                CardReaderViewModel.instance.selectedBatch.collect { batchName ->
+                CardReaderViewModel.instance!!.selectedBatch.collect { batchName ->
                     if (batchName.isNotEmpty()) {
                         val batchNumber = batchName.replace("Batch ", "").trim().toInt()
-                        CardReaderViewModel.instance.startSession(batchNumber)
+                        CardReaderViewModel.instance!!.startSession(batchNumber)
                     }
                 }
             }
@@ -285,16 +286,187 @@ class MainActivity : ComponentActivity() {
         if (isEnquiryMode) {
             processEnquiryNFCTag(tag, isoDep)
         }else {
-            // Batch verification logic
-            val selectedBatch = CardReaderViewModel.instance.getCurrentBatch()
-            if (selectedBatch.isEmpty()) {
-                Toast.makeText(this, "Please select a batch first", Toast.LENGTH_SHORT).show()
-                return
+            // Check if the device is online
+            val isConnected = CardReaderViewModel.instance?.isConnected?.value ?: false
+
+            if (!isConnected) {
+                // OFFLINE MODE = Read and store cards without job selection
+                Log.d(TAG, "Device is offline - scanning without job requirement")
+                processOfflineNFCTag(tag, isoDep)
+            } else {
+                // ONLINE MODE - Require job selection
+                val selectedJob = CardReaderViewModel.instance!!.getCurrentBatch()
+
+                if (selectedJob.isEmpty()) {
+                    Toast.makeText(this, "Please select a job first", Toast.LENGTH_SHORT).show()
+                    return
+                }
+
+                processVerificationNFCTag(tag, isoDep, selectedJob)
+
             }
 
-            processVerificationNFCTag(tag, isoDep, selectedBatch)
         }
     }
+
+    private fun processOfflineNFCTag(tag: Tag, isoDep: IsoDep) {
+        readingJob = lifecycleScope.launch {
+            try {
+                Log.d(TAG, "OFFLINE MODE CARD READ")
+                val startTime = System.currentTimeMillis()
+
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Reading card (Offline mode)...", Toast.LENGTH_SHORT).show()
+                }
+
+                val cardData = withContext(Dispatchers.IO) {
+                    withTimeout(2000L) {
+                        cardDataReader.readCardDataAsync(isoDep)
+                    }
+                }
+
+                val totalTime = System.currentTimeMillis() - startTime
+                Log.d(TAG, "OFFLINE CARD READ COMPLETED in ${totalTime}ms")
+
+                withContext(Dispatchers.Main) {
+                    if (cardData.cardId != null) {
+                        // Check if we have a loaded batch
+                        val currentBatch = CardReaderViewModel.instance?.getCurrentBatch()
+
+                        if (!currentBatch.isNullOrEmpty()) {
+                            // Verify against loaded batch using local DB
+                            val verification = withContext(Dispatchers.IO) {
+                                cardRepository.verifyScannedCardAgainstBatch(
+                                    scannedCardId = cardData.cardId,
+                                    targetBatchName = currentBatch,
+                                    holderName = cardData.holderName,
+                                    additionalData = cardData.additionalInfo
+                                )
+                            }
+
+                            if (verification.isSuccess) {
+                                // Card matched - add as verified
+                                val cardInfo = CardInfo(
+                                    id = cardData.cardId,
+                                    timestamp = System.currentTimeMillis(),
+                                    additionalInfo = buildString {
+                                        appendLine("Batch: $currentBatch")
+                                        cardData.holderName?.let {
+                                            if (it.isNotBlank()) appendLine("Name: $it")
+                                        }
+                                        appendLine("Verified offline")
+                                    },
+                                    techList = tag.techList.toList(),
+                                    verificationStatus = "VERIFIED",
+                                    batchName = currentBatch,
+                                    isVerified = true
+                                )
+
+                                CardReaderViewModel.instance?.addCard(cardInfo)
+//                                playSuccessSound(this@MainActivity)
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "✅ Verified offline: ${cardData.cardId}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                // Card not in batch
+                                playErrorSound()
+                                showNotFoundDialog(
+                                    cardId = cardData.cardId,
+                                    message = "Card not found in $currentBatch (offline verification)"
+                                )
+                            }
+                        } else {
+                            // No batch loaded - store for later
+                            CardReaderViewModel.instance?.addCardOffline(
+                                cardId = cardData.cardId,
+                                holderName = cardData.holderName,
+                                additionalData = cardData.additionalInfo
+                            )
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Card saved offline (no job loaded)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Could not read card ID",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            } catch(e: TimeoutCancellationException) {
+                Log.e(TAG, "Card read timeout in offline mode")
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Card read timeout", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error reading card offline: ${e.message}")
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+//    private fun processOfflineNFCTag(tag: Tag, isoDep: IsoDep) {
+//        readingJob = lifecycleScope.launch {
+//            try {
+//                Log.d(TAG, "OFFLINE MODE CARD READ")
+//                val startTime = System.currentTimeMillis()
+//
+//                withContext(Dispatchers.Main) {
+//                    Toast.makeText(this@MainActivity, "Reading card (Offline mode)...", Toast.LENGTH_SHORT).show()
+//                }
+//
+//                val cardData = withContext(Dispatchers.IO) {
+//                    withTimeout(2000L) {
+//                        cardDataReader.readCardDataAsync(isoDep)
+//                    }
+//                }
+//
+//                val totalTime = System.currentTimeMillis() - startTime
+//                Log.d(TAG, "OFFLINE CARD READ COMPLETED in ${totalTime}ms")
+//                Log.d(TAG, "Card ID: ${cardData.cardId}")
+//
+//                withContext(Dispatchers.Main) {
+//                    if (cardData.cardId != null) {
+//                        // Store offline
+//                        CardReaderViewModel.instance?.addCardOffline(
+//                            cardId = cardData.cardId,
+//                            holderName = cardData.holderName,
+//                            additionalData = cardData.additionalInfo
+//                        )
+//
+//                        Toast.makeText(
+//                            this@MainActivity,
+//                            "Card saved offline: ${cardData.cardId}",
+//                            Toast.LENGTH_SHORT
+//                        ).show()
+//                    } else {
+//                        Toast.makeText(
+//                            this@MainActivity,
+//                            "Could not read card ID",
+//                            Toast.LENGTH_SHORT
+//                        ).show()
+//                    }
+//                }
+//            } catch(e: TimeoutCancellationException) {
+//                Log.e(TAG, "Card read timeout in offline mode")
+//                withContext(Dispatchers.Main) {
+//                    Toast.makeText(this@MainActivity, "Card read timeout", Toast.LENGTH_SHORT).show()
+//                }
+//            }catch (e: Exception) {
+//                Log.e(TAG, "Error reading card offline: ${e.message}")
+//                withContext(Dispatchers.Main) {
+//                    Toast.makeText(this@MainActivity, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+//                }
+//            }
+//        }
+//    }
 
     private fun processEnquiryNFCTag(tag: Tag, isoDep: IsoDep) {
         readingJob = lifecycleScope.launch {
@@ -332,7 +504,7 @@ class MainActivity : ComponentActivity() {
                         Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
 
                         // Trigger error result
-                        val errorResult = CardRepository.CardEnquiryResult(
+                        val errorResult = CardEnquiryResult(
                             cardExists = false,
                             batchName = null,
                             isVerified = false,
@@ -340,7 +512,7 @@ class MainActivity : ComponentActivity() {
                             batchCard = null,
                             verifiedCard = null
                         )
-                        CardReaderViewModel.instance.triggerEnquiryResult(errorResult, "UNKNOWN_ID", totalTime)
+                        CardReaderViewModel.instance!!.triggerEnquiryResult(errorResult, "UNKNOWN_ID", totalTime)
 
 
                     }
@@ -351,7 +523,7 @@ class MainActivity : ComponentActivity() {
                     Toast.makeText(this@MainActivity, "Card read timeout (>5s)", Toast.LENGTH_LONG).show()
 
                     // Trigger timeout error result
-                    val errorResult = CardRepository.CardEnquiryResult(
+                    val errorResult = CardEnquiryResult(
                         cardExists = false,
                         batchName = null,
                         isVerified = false,
@@ -359,7 +531,7 @@ class MainActivity : ComponentActivity() {
                         batchCard = null,
                         verifiedCard = null
                     )
-                    CardReaderViewModel.instance.triggerEnquiryResult(errorResult, "TIMEOUT", 5000)
+                    CardReaderViewModel.instance!!.triggerEnquiryResult(errorResult, "TIMEOUT", 5000)
 
                 }
             } catch (e: Exception) {
@@ -368,7 +540,7 @@ class MainActivity : ComponentActivity() {
                     Toast.makeText(this@MainActivity, "Error reading card: ${e.message}", Toast.LENGTH_LONG).show()
 
                     // Trigger general error result
-                    val errorResult = CardRepository.CardEnquiryResult(
+                    val errorResult = CardEnquiryResult(
                         cardExists = false,
                         batchName = null,
                         isVerified = false,
@@ -376,7 +548,7 @@ class MainActivity : ComponentActivity() {
                         batchCard = null,
                         verifiedCard = null
                     )
-                    CardReaderViewModel.instance.triggerEnquiryResult(errorResult, "ERROR", 0)
+                    CardReaderViewModel.instance!!.triggerEnquiryResult(errorResult, "ERROR", 0)
 
                 }
             }
@@ -388,7 +560,7 @@ class MainActivity : ComponentActivity() {
             try {
 
                 // Start searching
-                CardReaderViewModel.instance.setEnquirySearching(true)
+                CardReaderViewModel.instance!!.setEnquirySearching(true)
 
                 Log.d(TAG, "Starting direct enquiry for card: $cardId")
 
@@ -407,9 +579,9 @@ class MainActivity : ComponentActivity() {
                 // Trigger the result in the ViewModel - this will show the dialog
                 withContext(Dispatchers.Main) {
                     //Stop searching
-                    CardReaderViewModel.instance.setEnquirySearching(false)
+                    CardReaderViewModel.instance!!.setEnquirySearching(false)
                     //Trigger the result in the ViewModel - this will show the dialog
-                    CardReaderViewModel.instance.triggerEnquiryResult(enquiryResult,cardId, readTimeMs)
+                    CardReaderViewModel.instance!!.triggerEnquiryResult(enquiryResult,cardId, readTimeMs)
 
                 }
 
@@ -418,8 +590,8 @@ class MainActivity : ComponentActivity() {
 
                 withContext(Dispatchers.Main) {
                     // Stop searching on error
-                    CardReaderViewModel.instance.setEnquirySearching(false)
-                    val errorResult = CardRepository.CardEnquiryResult(
+                    CardReaderViewModel.instance!!.setEnquirySearching(false)
+                    val errorResult = CardEnquiryResult(
                         cardExists = false,
                         batchName = null,
                         isVerified = false,
@@ -427,13 +599,13 @@ class MainActivity : ComponentActivity() {
                         batchCard = null,
                         verifiedCard = null
                     )
-                    CardReaderViewModel.instance.triggerEnquiryResult(errorResult, cardId, readTimeMs)
+                    CardReaderViewModel.instance!!.triggerEnquiryResult(errorResult, cardId, readTimeMs)
                 }
             }
         }
     }
 
-    private suspend fun performDirectApiEnquiry(cardId: String): CardRepository.CardEnquiryResult {
+    private suspend fun performDirectApiEnquiry(cardId: String): CardEnquiryResult {
         return try {
             Log.d(TAG, "Making direct API call for card: $cardId")
 
@@ -455,7 +627,7 @@ class MainActivity : ComponentActivity() {
             Log.d(TAG, "Extracted - cardExists: $cardExists, batchName: '$batchName', batchNumber: $batchNumber")
 
             // Convert API response to CardEnquiryResult
-            CardRepository.CardEnquiryResult(
+            CardEnquiryResult(
                 cardExists = cardExists,
                 batchName = batchName, // Use the full batch name from API: "Batch 10 - Port Stuart Cards"
                 isVerified = cardData?.status == "ACTIVE", // Assuming ACTIVE status means verified
@@ -466,7 +638,7 @@ class MainActivity : ComponentActivity() {
 
         } catch (e: Exception) {
             Log.e(TAG, "Error during direct API enquiry: ${e.message}")
-            CardRepository.CardEnquiryResult(
+            CardEnquiryResult(
                 cardExists = false,
                 batchName = null,
                 isVerified = false,
@@ -478,16 +650,16 @@ class MainActivity : ComponentActivity() {
     }
 
     // ADDED: Comprehensive enquiry method
-    private suspend fun performComprehensiveEnquiry(cardId: String): CardRepository.CardEnquiryResult {
+    private suspend fun performComprehensiveEnquiry(cardId: String): CardEnquiryResult {
         return try {
             Log.d(TAG, "Starting comprehensive enquiry for card: $cardId")
 
             // Get all available batches
-            val batches = CardReaderViewModel.instance.availableBatches.value
+            val batches = CardReaderViewModel.instance!!.availableBatches.value
 
             if (batches.isEmpty()) {
                 Log.w(TAG, "No batches available for search")
-                return CardRepository.CardEnquiryResult(
+                return CardEnquiryResult(
                     cardExists = false,
                     batchName = null,
                     isVerified = false,
@@ -524,7 +696,7 @@ class MainActivity : ComponentActivity() {
                         Log.d(TAG, "✅ Card found in batch: $batchName")
 
 
-                        return CardRepository.CardEnquiryResult(
+                        return CardEnquiryResult(
                             cardExists = true,
                             batchName = batchName,
                             isVerified = true,
@@ -544,7 +716,7 @@ class MainActivity : ComponentActivity() {
             // Card not found in any batch
             Log.d(TAG, "❌ Card not found in any of the ${batches.size} available batches")
 
-            return CardRepository.CardEnquiryResult(
+            return CardEnquiryResult(
                 cardExists = false,
                 batchName = null,
                 isVerified = false,
@@ -555,7 +727,7 @@ class MainActivity : ComponentActivity() {
 
         } catch (e: Exception) {
             Log.e(TAG, "Error during comprehensive enquiry: ${e.message}")
-            return CardRepository.CardEnquiryResult(
+            return CardEnquiryResult(
                 cardExists = false,
                 batchName = null,
                 isVerified = false,
@@ -756,7 +928,7 @@ class MainActivity : ComponentActivity() {
                 )
 
                 // Add to UI
-                CardReaderViewModel.instance.addCard(cardInfo)
+                CardReaderViewModel.instance!!.addCard(cardInfo)
 
                 // Show success message
                 withContext(Dispatchers.Main) {
@@ -822,7 +994,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showNotFoundDialog(cardId: String, message: String) {
-        CardReaderViewModel.instance.showNotFoundDialog(
+        CardReaderViewModel.instance!!.showNotFoundDialog(
             title = "Card Not Found in Selected Batch",
             message = "Card ID: $cardId\n\n$message"
         )
@@ -840,13 +1012,13 @@ class MainActivity : ComponentActivity() {
                 batchName = targetBatch,
                 isVerified = false
             )
-            CardReaderViewModel.instance.addCard(cardInfo)
+            CardReaderViewModel.instance!!.addCard(cardInfo)
         }
     }
 
     private fun buildSuccessCardInfoString(
         cardData: OptimizedCardDataReader.CardData,
-        verificationResult: CardRepository.VerificationResult,
+        verificationResult: VerificationResult,
         readTimeMs: Long,
         verificationTimeMs: Long
     ): String {

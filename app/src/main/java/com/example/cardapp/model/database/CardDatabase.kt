@@ -8,13 +8,14 @@ import com.example.cardapp.model.BatchCard
 import com.example.cardapp.model.VerifiedCard
 
 @Database(
-    entities = [BatchCard::class, VerifiedCard::class],
-    version = 1,
+    entities = [BatchCard::class, VerifiedCard::class, OfflineCard::class],
+    version = 2,
     exportSchema = false
 )
 abstract class CardDatabase : RoomDatabase() {
     abstract fun batchCardDao(): BatchCardDao
     abstract fun verifiedCardDao(): VerifiedCardDao
+    abstract fun offlineCardDao(): OfflineCardDao
 
     companion object {
         @Volatile
@@ -26,7 +27,9 @@ abstract class CardDatabase : RoomDatabase() {
                     context.applicationContext,
                     CardDatabase::class.java,
                     "card_database"
-                ).build()
+                )
+                    .fallbackToDestructiveMigration()
+                    .build()
                 INSTANCE = instance
                 instance
             }

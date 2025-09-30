@@ -6,6 +6,8 @@ data class CardInfo(
     val additionalInfo: String,
     val techList: List<String>,
     val verificationStatus: String? = null,
+    val verificationMessage: String? = null,
     val batchName: String? = null,
     val isVerified: Boolean = false
 )
+

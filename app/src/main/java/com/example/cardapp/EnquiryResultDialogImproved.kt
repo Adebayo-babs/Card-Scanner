@@ -29,7 +29,7 @@ import com.example.cardapp.repository.CardRepository
 
 @Composable
 fun EnquiryResultDialogImproved(
-    result: CardRepository.CardEnquiryResult,
+    result: CardEnquiryResult,
     cardId: String,
     onDismiss: () -> Unit
 ) {

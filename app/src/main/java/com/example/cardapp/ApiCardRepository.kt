@@ -96,6 +96,37 @@ class ApiCardRepository {
         }
     }
 
+    suspend fun fetchJobByJobNumber(jobNumber: String): BatchData? {
+        return try {
+            Log.d(TAG, "Fetching batch data by job number: $jobNumber")
+
+            val response = api.fetchJobByJobNumber(FetchJobByJobRequest(jobNumber))
+            Log.d(TAG, "Job batch fetch response: ${response.message}")
+
+            val batchData = response.data?.let { data ->
+                BatchData(
+                    batchNumber = data.batchNumber,
+                    batchName = data.batchName,
+                    cardIds = data.cardIds,
+                    totalCards = data.totalCards
+                )
+            }
+
+            // Cache using batch number as key if we got the data
+            if (batchData != null) {
+                batchCache[batchData.batchNumber] = batchData
+                Log.d(TAG, "Cached batch data from job $jobNumber -> batch ${batchData.batchNumber} with ${batchData.cardIds.size} cards")
+            }
+
+            batchData
+
+        } catch (e: Exception) {
+            Log.e(TAG,"Error fetching job with job number $jobNumber: ${e.message}")
+            e.printStackTrace()
+            null
+        }
+    }
+
     // Optimized card verification
     suspend fun verifyCardInBatch(cardId: String, batchNumber: Int): CardVerificationResult {
         return try {

@@ -76,7 +76,7 @@ fun MainMenuScreen(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Person,
-                    contentDescription = "Card Batch Scanning",
+                    contentDescription = "Card Job Scanning",
                     modifier = Modifier.size(28.dp),
                     tint = MaterialTheme.colorScheme.primary
                 )
@@ -84,7 +84,7 @@ fun MainMenuScreen(
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                    text = "Card Batch Scanning",
+                    text = "Card Job Scanning",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -92,7 +92,7 @@ fun MainMenuScreen(
                 )
 
                 Text(
-                    text = "Scan and verify cards against selected batch",
+                    text = "Scan and verify cards against selected job",
                     fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                     textAlign = TextAlign.Center,
@@ -103,61 +103,61 @@ fun MainMenuScreen(
                     onClick = onBatchScanningClick,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Start Batch Scanning")
+                    Text("Start Job Scanning")
                 }
             }
         }
 
         // Enquiry Button
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer
-            ),
-            elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Search,
-                    contentDescription = "Card Enquiry",
-                    modifier = Modifier.size(28.dp),
-                    tint = MaterialTheme.colorScheme.secondary
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = "Card Enquiry",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    textAlign = TextAlign.Center
-                )
-
-                Text(
-                    text = "Search for cards across all available batches",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = 8.dp, bottom = 16.dp)
-                )
-
-                Button(
-                    onClick = onEnquiryClick,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.secondary
-                    )
-                ) {
-                    Text("Start Enquiry")
-                }
-            }
-        }
+//        Card(
+//            modifier = Modifier.fillMaxWidth(),
+//            colors = CardDefaults.cardColors(
+//                containerColor = MaterialTheme.colorScheme.secondaryContainer
+//            ),
+//            elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+//        ) {
+//            Column(
+//                modifier = Modifier
+//                    .fillMaxWidth()
+//                    .padding(24.dp),
+//                horizontalAlignment = Alignment.CenterHorizontally
+//            ) {
+//                Icon(
+//                    imageVector = Icons.Filled.Search,
+//                    contentDescription = "Card Enquiry",
+//                    modifier = Modifier.size(28.dp),
+//                    tint = MaterialTheme.colorScheme.secondary
+//                )
+//
+//                Spacer(modifier = Modifier.height(8.dp))
+//
+//                Text(
+//                    text = "Card Enquiry",
+//                    fontSize = 20.sp,
+//                    fontWeight = FontWeight.SemiBold,
+//                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+//                    textAlign = TextAlign.Center
+//                )
+//
+//                Text(
+//                    text = "Search for cards across all available batches",
+//                    fontSize = 14.sp,
+//                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+//                    textAlign = TextAlign.Center,
+//                    modifier = Modifier.padding(top = 8.dp, bottom = 16.dp)
+//                )
+//
+//                Button(
+//                    onClick = onEnquiryClick,
+//                    modifier = Modifier.fillMaxWidth(),
+//                    colors = ButtonDefaults.buttonColors(
+//                        containerColor = MaterialTheme.colorScheme.secondary
+//                    )
+//                ) {
+//                    Text("Start Enquiry")
+//                }
+//            }
+//        }
 
         Spacer(modifier = Modifier.height(32.dp))
 

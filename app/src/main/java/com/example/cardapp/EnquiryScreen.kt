@@ -48,7 +48,7 @@ import com.example.cardapp.viewmodel.CardReaderViewModel
 @Composable
 fun EnquiryScreen(
     onBackClick: () -> Unit,
-    viewModel: CardReaderViewModel = viewModel { CardReaderViewModel.instance }
+    viewModel: CardReaderViewModel = viewModel { CardReaderViewModel.instance!! }
 ) {
 
     BackHandler {
@@ -58,7 +58,7 @@ fun EnquiryScreen(
     var enquiryHistory by remember { mutableStateOf<List<EnquiryHistoryItem>>(emptyList()) }
     val isSearching by viewModel.isEnquirySearching.collectAsState()
     var showResultDialog by remember { mutableStateOf(false) }
-    var currentResult by remember { mutableStateOf<CardRepository.CardEnquiryResult?>(null) }
+    var currentResult by remember { mutableStateOf<CardEnquiryResult?>(null) }
     var currentCardId by remember { mutableStateOf<String?>(null) }
 
 
@@ -259,7 +259,7 @@ fun EnquiryScreen(
 
 @Composable
 fun EnquiryResultDialogDone(
-    result: CardRepository.CardEnquiryResult,
+    result: CardEnquiryResult,
     cardId: String,
     onDismiss: () -> Unit
 ) {

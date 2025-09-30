@@ -6,6 +6,7 @@ import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.lazy.items
@@ -17,13 +18,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -43,6 +51,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -64,7 +74,7 @@ import java.text.SimpleDateFormat
 @Composable
 fun CardReaderScreen(
     onBackClick: () -> Unit = {},
-    viewModel: CardReaderViewModel = viewModel { CardReaderViewModel.instance }
+    viewModel: CardReaderViewModel = viewModel { CardReaderViewModel.instance!! }
 ) {
 
     BackHandler {
@@ -73,6 +83,8 @@ fun CardReaderScreen(
 
     val cards by viewModel.cards.collectAsState()
     val selectedBatch by viewModel.selectedBatch.collectAsState()
+    val isConnected by viewModel.isConnected.collectAsState()
+    val offlineState by viewModel.offlineState.collectAsState()
     val context = LocalContext.current
 
     // Dialog state from ViewModel
@@ -83,72 +95,67 @@ fun CardReaderScreen(
     val coroutineScope = rememberCoroutineScope()
 
     var enquiryDialogCard by remember { mutableStateOf<CardInfo?>(null) }
-    var enquiryResult by remember { mutableStateOf<CardRepository.CardEnquiryResult?>(null) }
-    var batchNumberInput by remember { mutableStateOf("") }
-    var isValidBatchNumber by remember { mutableStateOf(true) }
+    var enquiryResult by remember { mutableStateOf<CardEnquiryResult?>(null) }
+    var jobNumberInput by remember { mutableStateOf("") }
+    var isValidInput by remember { mutableStateOf(true) }
     var isSearching by remember { mutableStateOf(false) }
-
-    // State to track batch fetch success
-    var batchFetched by remember { mutableStateOf(false) }
-    var fetchedBatchInfo by remember { mutableStateOf("") }
-
-    // State to control search visibility
+    var jobFetched by remember { mutableStateOf(false) }
+    var fetchedJobInfo by remember { mutableStateOf("") }
     var showSearchSection by remember { mutableStateOf(true) }
 
-    // Validate batch number input
-    val validateBatchInput: (String) -> Unit = { input ->
-        batchNumberInput = input
-        // Reset batch fetched state when input changes
-        batchFetched = false
-        fetchedBatchInfo = ""
-
-
+    // Validate job number input
+    val validateInput: (String) -> Unit = { input ->
+        jobNumberInput = input
+        // Job number validation - check if it matches pattern like "JOB04735191636"
         if (input.isNotEmpty()) {
-            // Check if input is a valid number and within reasonable range (1-50)
-            val batchNum = input.toIntOrNull()
-            isValidBatchNumber = batchNum != null && batchNum in 1..50
+            isValidInput = input.matches(Regex("^JOB\\d+$", RegexOption.IGNORE_CASE))
         } else {
-            isValidBatchNumber = true
+            isValidInput = true
         }
+
+        // Reset job fetched state when input changes
+        jobFetched = false
+        fetchedJobInfo = ""
     }
 
     // Button Search Click
-    val searchBatch: () -> Unit = {
-        if (batchNumberInput.isNotEmpty() && isValidBatchNumber) {
+    val searchJob: () -> Unit = searchJob@{
+        if (!isConnected) {
+            viewModel.showNotFoundDialog(
+                title = "No Internet Connection",
+                message = "Cannot fetch job while offline. Please connect to internet and try again  or you can scan offline"
+            )
+            return@searchJob
+        }
+        if (jobNumberInput.isNotEmpty() && isValidInput) {
             coroutineScope.launch {
                 isSearching = true
-                batchFetched = false
+                jobFetched = false
                 try {
-                    val batchNum = batchNumberInput.toInt()
-                    val formattedBatch = "Batch ${batchNum.toString().padStart(3, '0')}"
-
-                    //Load the batch from API
-                    val success = viewModel.loadSpecificBatch(formattedBatch)
-                    if (success) {
-                        viewModel.setSelectedBatch(formattedBatch)
-                        // Set batch fetched state
-                        batchFetched = true
-                        fetchedBatchInfo = formattedBatch
-
-                        // Auto-hide search section after successful batch load
+                    // Job number search
+                    val shouldProcessOffline = offlineState.offlineCardCount > 0
+                    val loadedBatchName = viewModel.loadJobByJobNumber(jobNumberInput, shouldProcessOffline)
+                    if (loadedBatchName != null) {
+                        viewModel.setSelectedBatch(loadedBatchName)
+                        jobFetched = true
+                        fetchedJobInfo = jobNumberInput
                         showSearchSection = false
-                        // Show success toast
+
                         Toast.makeText(
                             context,
-                            "Batch $batchNum fetched successfully",
+                            "Job loaded successfully",
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
-                        // Show error if batch not found
                         viewModel.showNotFoundDialog(
-                            title = "Batch not found",
-                            message = "Batch $batchNum is not available or active"
+                            title = "Job not found",
+                            message = "Job ${jobNumberInput} is not available or active"
                         )
                     }
                 } catch (e: Exception) {
                     viewModel.showNotFoundDialog(
                         title = "Error",
-                        message = "Failed to load batch: ${e.message}"
+                        message = "Failed to load job: ${e.message}"
                     )
                 } finally {
                     isSearching = false
@@ -172,11 +179,35 @@ fun CardReaderScreen(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             Text(
-                text = "Card Batch Verification",
+                text = "Card Job Verification",
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f)
             )
+
+            // Connection Status Indicator
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isConnected) Color.Green else Color.Red
+                        )
+                )
+
+                Icon(
+                    imageVector = if (isConnected) Icons.Default.Star else Icons.Default.Clear,
+                    contentDescription = if (isConnected) "Online" else "Offline",
+                    tint = if (isConnected) Color.Green else Color.Red,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
 
             // Toggle search section button
             if (!showSearchSection && selectedBatch.isNotEmpty()) {
@@ -184,14 +215,66 @@ fun CardReaderScreen(
                     onClick = { showSearchSection = true },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    Text("Change Batch", fontSize = 11.sp)
+                    Text("Change Job", fontSize = 11.sp)
                 }
             }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Collapsible Batch Search Section
+        // Offline Cards Indicator (when offline cards exist)
+        if (offlineState.offlineCardCount > 0 && isConnected) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.3f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "${offlineState.offlineCardCount} cards scanned offline",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Enter job number to process them",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            // Clear offline cards
+                            viewModel.clearProcessedOfflineCards()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("Clear", fontSize = 10.sp)
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        // Job Search Section
         if (showSearchSection) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -203,35 +286,46 @@ fun CardReaderScreen(
                     modifier = Modifier.padding(12.dp)
                 ) {
                     Text(
-                        text = "Enter Batch Number",
+                        text = "Enter Job Number",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(bottom = 6.dp)
                     )
 
-                    // Compact Batch Number Input with Search Button
+                    // Input field and search button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.Top
                     ) {
                         OutlinedTextField(
-                            value = batchNumberInput,
-                            onValueChange = validateBatchInput,
-                            label = { Text("Batch", fontSize = 11.sp) },
-                            placeholder = { Text("1-50", fontSize = 11.sp) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            isError = !isValidBatchNumber,
+                            value = jobNumberInput,
+                            onValueChange = { validateInput(it) },
+                            label = {
+                                Text(
+                                    "Job Number",
+                                    fontSize = 11.sp
+                                )
+                            },
+                            placeholder = {
+                                Text(
+                                    "JOB04735191636",
+                                    fontSize = 11.sp
+                                )
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Text
+                            ),
+                            isError = !isValidInput,
                             modifier = Modifier.weight(1f),
                             textStyle = TextStyle(fontSize = 13.sp),
                             singleLine = true
                         )
 
-                        // Search Button
                         OutlinedButton(
-                            onClick = searchBatch,
-                            enabled = batchNumberInput.isNotEmpty() && isValidBatchNumber && !isSearching,
+                            onClick = searchJob,
+                            enabled = jobNumberInput.isNotEmpty() && isValidInput && !isSearching,
                             modifier = Modifier.padding(top = 8.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                         ) {
@@ -242,23 +336,27 @@ fun CardReaderScreen(
                         }
                     }
 
-                    // Compact status messages
+                    // Status messages
                     when {
-                        !isValidBatchNumber -> {
+                        !isConnected -> {
                             Text(
-                                text = "Enter valid batch number (1-50)",
+                                text = "Internet connection required to fetch jobs",
                                 color = MaterialTheme.colorScheme.error,
                                 fontSize = 10.sp,
                                 modifier = Modifier.padding(top = 4.dp)
                             )
                         }
-                        batchFetched -> {
-                            val normalizedBatch = fetchedBatchInfo
-                                .filter { it.isDigit() }
-                                .toIntOrNull()
-                                ?.toString() ?: fetchedBatchInfo
+                        !isValidInput -> {
                             Text(
-                                text = "Batch $normalizedBatch loaded",
+                                text = "Enter valid job number (e.g., JOB04735191636)",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 10.sp,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                        jobFetched -> {
+                            Text(
+                                text = "${fetchedJobInfo} loaded",
                                 color = MaterialTheme.colorScheme.primary,
                                 fontSize = 12.sp,
                                 modifier = Modifier.padding(top = 4.dp)
@@ -266,7 +364,6 @@ fun CardReaderScreen(
                         }
                     }
 
-                    // Show loading indicator when searching
                     if (isSearching) {
                         Spacer(modifier = Modifier.height(4.dp))
                         LinearProgressIndicator(
@@ -277,7 +374,7 @@ fun CardReaderScreen(
             }
             Spacer(modifier = Modifier.height(8.dp))
         } else if (selectedBatch.isNotEmpty()) {
-            // Minimal batch indicator when search is hidden
+            // Minimal job indicator
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
@@ -292,17 +389,36 @@ fun CardReaderScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Current Batch: Batch $batchNumberInput",
+                        text = "Current: $fetchedJobInfo",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.Bold
                     )
+
+                    if (!isConnected) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Clear,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Offline Mode",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Header row with count and clear button - made more compact
+        // Header row with count and clear button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -316,11 +432,25 @@ fun CardReaderScreen(
                 )
                 if (cards.isNotEmpty()) {
                     val verifiedCount = cards.count { it.isVerified }
-                    Text(
-                        text = "✅ $verifiedCount verified",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                    )
+                    val offlineCount = cards.count { it.verificationStatus == "OFFLINE"}
+
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (verifiedCount > 0) {
+                            Text(
+                                text = "✅ $verifiedCount verified",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                        if (offlineCount > 0) {
+                            Text(
+                                text = "📱 $offlineCount offline",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                    }
                 }
             }
             if (cards.isNotEmpty()) {
@@ -335,42 +465,48 @@ fun CardReaderScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Cards list - now gets maximum available space
+        // Cards list
         Box(modifier = Modifier.weight(1f)) {
-            if (cards.isEmpty()) {
-                EmptyStateCard(selectedBatch = selectedBatch)
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(6.dp), // Reduced spacing
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(
-                        items = cards.reversed(), // Show most recent first
-                        key = { cardInfo -> "${cardInfo.id}_${cardInfo.timestamp}" }
-                    ) { cardInfo ->
-                        CardInfoItem(
-                            cardInfo = cardInfo,
-                            dateFormatter = dateFormatter,
-                            onRemove = { viewModel.removeCard(cardInfo) },
-                            onEnquiry = { card ->
-                                // Perform enquiry when button is clicked
-                                coroutineScope.launch {
-                                    try {
-                                        enquiryResult = viewModel.performEnquiry(card.id)
-                                        enquiryDialogCard = card
-                                    } catch (e: Exception) {
-                                        Toast.makeText(
-                                            context,
-                                            "Enquiry failed: ${e.message}",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
+
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(
+                    items = cards.reversed(), // Show most recent first
+                    key = { cardInfo -> "${cardInfo.id}_${cardInfo.timestamp}" }
+                ) { cardInfo ->
+                    CardInfoItem(
+                        cardInfo = cardInfo,
+                        dateFormatter = dateFormatter,
+                        onRemove = { viewModel.removeCard(cardInfo) },
+                        onEnquiry = { card ->
+                            if (!isConnected) {
+                                Toast.makeText(
+                                    context,
+                                    "Enquiry requires internet connection",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@CardInfoItem
+                            }
+                            // Perform enquiry when button is clicked
+                            coroutineScope.launch {
+                                try {
+                                    enquiryResult = viewModel.performEnquiry(card.id)
+                                    enquiryDialogCard = card
+                                } catch (e: Exception) {
+                                    Toast.makeText(
+                                        context,
+                                        "Enquiry failed: ${e.message}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
                             }
-                        )
-                    }
+                        }
+                    )
                 }
             }
+
         }
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -379,14 +515,15 @@ fun CardReaderScreen(
             viewModel = viewModel,
             modifier = Modifier.padding(bottom = 8.dp),
             currentCardCount = cards.size,
+            isConnected = isConnected,
             onSubmissionSuccess = {
                 // Clear all after successful submission
                 viewModel.clearCards()
                 viewModel.setSelectedBatch("")
-                batchNumberInput = ""
-                batchFetched = false
-                fetchedBatchInfo = ""
-                showSearchSection = true // Show search section again after submission
+                jobNumberInput = ""
+                jobFetched = false
+                fetchedJobInfo = ""
+                showSearchSection = true
             }
         )
     }
@@ -397,6 +534,15 @@ fun CardReaderScreen(
         message = dialogState.message,
         onDismiss = { viewModel.dismissDialog()}
     )
+
+    // Offline Batch Scan Results Dialog
+    if (offlineState.showOfflineDialog && offlineState.batchScanResults != null) {
+        OfflineBatchScanDialog(
+            batchScanResult = offlineState.batchScanResults!!,
+            onDismiss = { viewModel.dismissOfflineDialog() },
+            onClearProcessed = { viewModel.clearProcessedOfflineCards() }
+        )
+    }
 
     // Enquiry Result Dialog
     enquiryDialogCard?.let { card ->

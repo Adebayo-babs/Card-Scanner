@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,7 +38,7 @@ fun CardInfoItem(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
             containerColor = when (cardInfo.verificationStatus) {
-                "VERIFIED" -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
+                "VERIFIED" -> Color(0xFFB9F6CA)
                 "NOT_FOUND" -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f)
                 "ERROR" -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
                 else -> MaterialTheme.colorScheme.surfaceVariant
